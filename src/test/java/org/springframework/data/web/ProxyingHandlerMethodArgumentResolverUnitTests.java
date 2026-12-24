@@ -17,12 +17,18 @@ package org.springframework.data.web;
 
 import static org.assertj.core.api.Assertions.*;
 
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.core.MethodParameter;
+import org.springframework.core.SpringProperties;
 import org.springframework.core.convert.support.DefaultConversionService;
+import org.springframework.data.projection.TargetAware;
 import org.springframework.data.web.ProjectingJackson2HttpMessageConverterUnitTests.SampleInterface;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.context.request.ServletWebRequest;
 
 /**
  * Unit tests for {@link ProxyingHandlerMethodArgumentResolver}.
@@ -72,8 +78,61 @@ public class ProxyingHandlerMethodArgumentResolverUnitTests {
 		assertThat(resolver.supportsParameter(parameter)).isFalse();
 	}
 
+	@Test // GH-3495
+	void limitsCollectionSizeWhenBindingPayload() throws Exception {
+
+		Map<?, ?> target = bindCollectionPayload(resolver, "names[5000]");
+
+		assertThat((Collection<?>) target.get("names")).isNullOrEmpty();
+	}
+
+	@Test // GH-3495
+	void bindsCollectionWithinDefaultLimit() throws Exception {
+
+		Map<?, ?> target = bindCollectionPayload(resolver, "names[1023]");
+
+		assertThat((Collection<?>) target.get("names")).hasSize(1024);
+	}
+
+	@Test // GH-3495
+	void considersConfiguredCollectionSizeLimit() throws Exception {
+
+		SpringProperties.setProperty(ProxyingHandlerMethodArgumentResolver.COLLECTION_SIZE_LIMIT_PARAM, "16");
+
+		try {
+
+			var customResolver = new ProxyingHandlerMethodArgumentResolver(() -> new DefaultConversionService(), true);
+
+			assertThat((Collection<?>) bindCollectionPayload(customResolver, "names[15]").get("names")).hasSize(16);
+			assertThat((Collection<?>) bindCollectionPayload(customResolver, "names[16]").get("names")).isNullOrEmpty();
+		} finally {
+			SpringProperties.setProperty(ProxyingHandlerMethodArgumentResolver.COLLECTION_SIZE_LIMIT_PARAM, null);
+		}
+	}
+
+	private static Map<?, ?> bindCollectionPayload(ProxyingHandlerMethodArgumentResolver resolver, String parameterName)
+			throws Exception {
+
+		var method = Controller.class.getMethod("with", CollectionPayload.class);
+		var parameter = new MethodParameter(method, 0);
+
+		var request = new MockHttpServletRequest();
+		request.addParameter(parameterName, "Spring");
+
+		Object result = resolver.createAttribute("payload", parameter, null, new ServletWebRequest(request));
+
+		assertThat(result).isInstanceOf(CollectionPayload.class).isInstanceOf(TargetAware.class);
+
+		return (Map<?, ?>) ((TargetAware) result).getTarget();
+	}
+
 	@ProjectedPayload
 	interface AnnotatedInterface {}
+
+	@ProjectedPayload
+	interface CollectionPayload {
+		List<String> getNames();
+	}
 
 	interface UnannotatedInterface {}
 
@@ -86,5 +145,7 @@ public class ProxyingHandlerMethodArgumentResolverUnitTests {
 		void with(SampleInterface param);
 
 		void with(List<Object> param);
+
+		void with(CollectionPayload param);
 	}
 }
