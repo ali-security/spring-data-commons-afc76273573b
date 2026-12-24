@@ -1,0 +1,114 @@
+# Build and test spring-data-commons on GitHub Actions.
+# Upstream builds on Jenkins only (see Jenkinsfile): "test: baseline (main)" on
+# eclipse-temurin 17 and "test: baseline (next)" on eclipse-temurin 21, both running
+# `./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U`.
+# This workflow mirrors those two stages and uploads the jar built on the Java 17 leg.
+
+name: Seal build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    name: Build and test (Java ${{ matrix.java }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [ '17', '21' ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+
+      # The Develocity (Gradle Enterprise) Maven extension in .mvn/extensions.xml can
+      # restore surefire results from its build cache instead of running the tests;
+      # turn the cache off so every run executes the suite.
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U \
+              -Dgradle.cache.local.enabled=false -Dgradle.cache.remote.enabled=false -DtrimStackTrace=false \
+              -Dtest='${{ inputs.test-filter }}' -Dsurefire.failIfNoSpecifiedTests=false
+          else
+            ./mvnw -s settings.xml clean dependency:list verify -Dsort -B -U \
+              -Dgradle.cache.local.enabled=false -Dgradle.cache.remote.enabled=false -DtrimStackTrace=false
+          fi
+
+      - name: Upload jar
+        if: matrix.java == '17'
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-data-commons-jar
+          path: target/spring-data-commons-*.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, re, xml.etree.ElementTree as ET
+          # AssertJ's assumeThat(...) throws AssumptionViolatedException with an empty
+          # message and carries the failed assumption on its cause, so for those skips
+          # report the 'Caused by' message (all its lines, up to the first stack frame)
+          # that surefire recorded in the skipped element.
+          def skip_reason(tc, s):
+              msg = (s.get('message') or '').strip()
+              body = (s.text or '').strip()
+              causes, cur = [], None
+              for l in body.splitlines():
+                  l = l.strip()
+                  if l.startswith('Caused by:'):
+                      cur = [l]
+                      causes.append(cur)
+                  elif cur is not None and (l.startswith('at ') or l.startswith('...')):
+                      cur = None
+                  elif cur is not None and l:
+                      cur.append(l)
+              causes = [' '.join(c) for c in causes]
+              # Quote the test-source statement that raised the assumption, taken from
+              # the first stack frame of the test class itself.
+              cls = tc.get('classname')
+              for l in body.splitlines():
+                  m = re.match(r'\s*at ' + re.escape(cls) + r'[.$][\w$]+\((\w+\.(?:java|kt)):(\d+)\)', l)
+                  if m:
+                      src = glob.glob('src/test/*/' + cls.rsplit('.', 1)[0].replace('.', '/') + '/' + m.group(1))
+                      if src:
+                          stmt = open(src[0]).read().splitlines()[int(m.group(2)) - 1].strip()
+                          causes = [c + f' [assumption at {m.group(1)}:{m.group(2)}: {stmt}]' for c in causes]
+                      break
+              if msg and not msg.endswith(':') and not msg.endswith('Exception'):
+                  return msg
+              if causes:
+                  return ' | '.join(causes)
+              first = [l.strip() for l in body.splitlines() if l.strip()][:3]
+              return ' / '.join(first) or msg or 'no message recorded'
+          total = failures = errors = skipped = 0
+          skips = []
+          for f in sorted(glob.glob('target/surefire-reports/TEST-*.xml')):
+              root = ET.parse(f).getroot()
+              total += int(root.get('tests', 0))
+              failures += int(root.get('failures', 0))
+              errors += int(root.get('errors', 0))
+              skipped += int(root.get('skipped', 0))
+              for tc in root.iter('testcase'):
+                  s = tc.find('skipped')
+                  if s is not None:
+                      reason = skip_reason(tc, s)
+                      skips.append(f"{tc.get('classname')}#{tc.get('name')}: {reason}")
+          print(f"SUREFIRE SUMMARY: tests={total} passed={total - failures - errors - skipped} failures={failures} errors={errors} skipped={skipped}")
+          for line in skips:
+              print(f"SKIPPED {line}")
+          EOF
